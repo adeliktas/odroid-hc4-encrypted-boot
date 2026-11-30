@@ -1,0 +1,24 @@
+#!/bin/sh
+# Normal-OS update hook: normal kernel/initramfs/DTB stay on encrypted /boot.
+set -eu
+[ "$(hostname)" = odroidhc4 ] || exit 99
+. /etc/hc4-unlock/config
+[ "$(findmnt -rn --mountpoint /boot -o UUID)" = "$BOOT_FS_UUID" ] || { echo 'Encrypted /boot is not mounted; refusing update' >&2; exit 98; }
+version=${1:?kernel version required}
+case "$version" in *[!a-zA-Z0-9._+-]*|'') exit 97 ;; esac
+[ -s "/boot/vmlinuz-$version" ] && [ -s "/boot/initrd.img-$version" ] || exit 96
+umask 077
+mkdir -p /boot/hc4
+install -m 600 "/boot/vmlinuz-$version" /boot/hc4/kernel.new
+install -m 600 "/boot/initrd.img-$version" /boot/hc4/initrd.new
+dtb=/boot/dtb/amlogic/meson-sm1-odroid-hc4.dtb
+[ -f "/boot/dtb-$version/amlogic/meson-sm1-odroid-hc4.dtb" ] && dtb="/boot/dtb-$version/amlogic/meson-sm1-odroid-hc4.dtb"
+# The repaired Armbian boot rejects obsolete i2cA and restores this stock tree.
+# HC4 RTC/I2C and PWM fan are already enabled in it; do not apply a partial set.
+install -m 600 "$dtb" /boot/hc4/normal.dtb.new
+sync -f /boot
+mv /boot/hc4/kernel.new /boot/hc4/kernel
+mv /boot/hc4/initrd.new /boot/hc4/initrd
+mv /boot/hc4/normal.dtb.new /boot/hc4/normal.dtb
+printf '%s\n' "$version" > /boot/hc4/kernel-version
+sync -f /boot

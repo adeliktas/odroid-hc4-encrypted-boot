@@ -1,0 +1,49 @@
+#!/bin/sh
+case "${1:-}" in prereqs) exit 0 ;; esac
+case " $(cat /proc/cmdline) " in *' hc4_bootstrap=1 '*) ;; *) exit 0 ;; esac
+# The initramfs has no reliable normal hostname yet; bootargs and UUID guards are the trust boundary.
+fail() {
+    if command -v stop_unlock_network >/dev/null 2>&1; then stop_unlock_network; fi
+    echo "HC4 unlock stopped: $*" > /dev/tty1
+    echo "Recovery shell; use reboot -f or poweroff -f after unmounting." > /dev/tty1
+    exec sh < /dev/tty1 > /dev/tty1 2>&1
+}
+. /hc4/config
+. /hc4/unlock-functions
+. /hc4/lan-functions
+mkdir -p /hc4/early /hc4/boot /dev/mapper
+modprobe dm_mod || fail 'dm_mod unavailable'
+modprobe dm_crypt || fail 'dm_crypt unavailable'
+early=$(/sbin/blkid -U "$BOOTSTRAP_UUID")
+bootdev=$(/sbin/blkid -U "$BOOT_LUKS_UUID")
+[ -b "$early" ] && [ -b "$bootdev" ] || fail 'expected card UUIDs not found'
+mount -t ext4 "$early" /hc4/early || fail 'bootstrap mount failed'
+STAGE=/hc4/early/reboot.key
+RAM=/run/hc4-passphrase
+unlock_boot "$bootdev" hc4_boot || fail 'unlock cancelled or staging cleanup failed'
+# An interactive (SSH/tty) unlock has exercised the Ethernet PHY; kexec'ing the
+# normal kernel over that state leaves the external PHY dead (hardware-proven).
+# Stage the credential instead and warm-reboot; the staged boot never loads the
+# Ethernet driver, so its kexec hands off a firmware-fresh PHY.
+if [ "${UNLOCK_MODE:-}" = interactive ] && stage_and_reboot; then
+    echo 'HC4: credential staged; rebooting without kexec' > /dev/tty1
+    cryptsetup close hc4_boot 2>/dev/null || :
+    umount /hc4/early 2>/dev/null || :
+    sync
+    sleep 3
+    busybox reboot -f || reboot -f
+    fail 'reboot did not happen'
+fi
+mount -t ext4 -o ro /dev/mapper/hc4_boot /hc4/boot || fail 'encrypted boot mount failed'
+[ -s /hc4/boot/hc4/kernel ] && [ -s /hc4/boot/hc4/initrd ] && [ -s /hc4/boot/hc4/normal.dtb ] || fail 'encrypted boot artifacts missing'
+next="root=/dev/mapper/hc4_root rootwait rootfstype=ext4 ro console=ttyAML0,115200 console=tty1 consoleblank=0 coherent_pool=2M loglevel=4 libata.force=noncq usb-storage.quirks=0x2537:0x1066:u,0x2537:0x1068:u video=HDMI-A-1:1920x1080@60 hc4_encrypted_os=1"
+/hc4/prepare-dtb /hc4/boot/hc4/normal.dtb /sys/firmware/fdt /run/hc4-normal.dtb || fail 'runtime DT memory/MAC fixups failed'
+/hc4/kexec -c -l /hc4/boot/hc4/kernel --initrd=/hc4/boot/hc4/initrd --dtb=/run/hc4-normal.dtb --append="$next" || fail 'kexec load failed'
+umount /hc4/boot || { /hc4/kexec -c -u; fail 'encrypted boot unmount failed'; }
+cryptsetup close hc4_boot || { /hc4/kexec -c -u; fail 'encrypted boot close failed'; }
+umount /hc4/early || { /hc4/kexec -c -u; fail 'bootstrap unmount failed'; }
+sync
+echo 'HC4: starting encrypted normal OS' > /dev/tty1
+/hc4/kexec -e
+/hc4/kexec -c -u
+fail 'kexec returned'

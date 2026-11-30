@@ -1,0 +1,65 @@
+#!/bin/sh
+set -eu
+# Durable trace: Armbian's journal is zram-backed and our bootstrap reboot -f
+# and kexec skip its disk-sync, so stage/clear evidence goes to the plaintext
+# bootstrap partition plus kmsg instead (same channel as hc4-eth-recover).
+trace() {
+    (printf '<6>hc4-reboot-key: %s\n' "$*" > /dev/kmsg) 2>/dev/null || :
+    if [ "${EARLY_OK:-0}" = 1 ]; then
+        printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || echo -)" "$*" \
+            >> "$EARLY/reboot-key.log" 2>/dev/null || :
+    else
+        printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || echo -)" "$*" \
+            >> /var/hc4-reboot-key.trace 2>/dev/null || :
+    fi
+}
+EARLY_OK=0
+[ "$(hostname)" = odroidhc4 ] || { trace 'wrong hostname'; exit 99; }
+. /etc/hc4-unlock/config
+[ "$(findmnt -rn --mountpoint "$EARLY" -o UUID)" = "$BOOTSTRAP_UUID" ] \
+    || { trace 'bootstrap identity check failed'; exit 98; }
+EARLY_OK=1
+umask 077
+# Stop-phase staging: only arm for an actual reboot, never poweroff/halt and
+# never for a plain service restart (no shutdown transaction in flight).
+stage_if_reboot() {
+    jobs=$(systemctl list-jobs 2>/dev/null || true)
+    case "$jobs" in
+        *'reboot.target'*start*|*'kexec.target'*start*) : ;;
+        *) trace 'stage-if-reboot skipped (not a reboot)'; return 0 ;;
+    esac
+    trace 'stage-if-reboot: reboot detected'
+    do_stage
+}
+
+do_stage() {
+    trace 'stage invoked'
+    [ -f "$SOURCE" ] && [ ! -L "$SOURCE" ] && [ -s "$SOURCE" ] \
+        || { trace 'source credential invalid'; exit 97; }
+    trap 'rm -f "$EARLY/reboot.key.new"' EXIT
+    install -m 600 "$SOURCE" "$EARLY/reboot.key.new"
+    sync -f "$EARLY/reboot.key.new"
+    mv -f "$EARLY/reboot.key.new" "$EARLY/reboot.key"
+    sync -f "$EARLY"
+    trace 'staged ok'
+}
+
+case "${1:-}" in
+    stage-if-reboot)
+        trace 'stage-if-reboot invoked'
+        stage_if_reboot
+        ;;
+    stage)
+        do_stage
+        ;;
+    clear)
+        trace 'clear invoked'
+        rm -f "$EARLY/reboot.key" "$EARLY/reboot.key.new"
+        sync -f "$EARLY"
+        trace 'cleared'
+        ;;
+    *)
+        trace 'unknown action'
+        exit 96
+        ;;
+esac

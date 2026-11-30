@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover HC4 Ethernet PHY after kexec handoff
+After=systemd-udevd.service
+Before=NetworkManager.service NetworkManager-wait-online.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hc4-eth-recover
+
+[Install]
+WantedBy=multi-user.target

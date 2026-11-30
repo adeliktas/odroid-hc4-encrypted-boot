@@ -1,0 +1,11 @@
+[Unit]
+Description=Remove stale HC4 reboot unlock material
+RequiresMountsFor=/bootstrap
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hc4-reboot-key clear
+
+[Install]
+WantedBy=multi-user.target

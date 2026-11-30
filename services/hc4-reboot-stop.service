@@ -1,0 +1,13 @@
+[Unit]
+Description=Arm HC4 reboot unlock during shutdown (stop-phase staging)
+# Normal unit: systemd guarantees stop jobs run; After=local-fs.target orders
+# our stop BEFORE bootstrap.mount's stop, so /bootstrap is still mounted.
+After=local-fs.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/hc4-reboot-key stage-if-reboot
+TimeoutStopSec=30
+[Install]
+WantedBy=multi-user.target

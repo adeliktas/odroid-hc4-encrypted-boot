@@ -1,0 +1,206 @@
+#!/bin/sh
+# Recover the HC4 Ethernet PHY when the boot-time MDIO scan fails (seen after the
+# kexec handoff: "MDIO device at address 0 is missing", then
+# "cannot attach to PHY (-ENODEV)"). Runs unattended; the board has no keyboard.
+# Logs go to the plaintext bootstrap partition because the guest journal does not
+# survive the board's hard power switch.
+#
+# Driver directory names are the platform_driver .name values (verified against
+# Linux v6.18 source, drivers/net/.../dwmac-meson8b.c and mdio-mux-meson-g12a.c),
+# NOT the module file names. See research/results-hc4-usb-ethernet-reset.md.
+set -u
+SYSFS=${SYSFS:-/sys}
+DMESG=${DMESG:-dmesg}
+LOG_FILE=${HC4_ETH_RECOVER_LOG:-/bootstrap/eth-recover.log}
+IFACE=end0
+DWMAC_DRV=meson8b-dwmac
+DWMAC_DEV=ff3f0000.ethernet
+MUX_DRV=g12a-mdio_mux
+MUX_NODE=mdio-multiplexer@4c000
+PHY_BUS_PREFIX=mdio_mux-0.0     # external child MDIO bus (reg 0)
+BOOTSTRAP_UUID=82863b22-7f8c-416f-a5b0-62171d94300e
+GPIO_OF_NODE=pinctrl@40         # periphs pinctrl bank that owns GPIOZ_15
+GPIO_PIN=15                     # GPIOZ_15 PHY reset (DT reset-gpios)
+DWMAC_NAME=
+MUX_NAME=
+LOG_ON=1
+
+log() {
+    printf 'hc4-eth-recover: %s\n' "$*" >&2
+    (printf '<3>hc4-eth-recover: %s\n' "$*" > /dev/kmsg) 2>/dev/null || :
+    [ "${LOG_ON:-1}" = 1 ] && [ -n "$LOG_FILE" ] || return 0
+    printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || echo -)" "$*" >> "$LOG_FILE" 2>/dev/null || :
+}
+
+# Always capture the live topology, both before and after any action, so a single
+# boot yields ground truth even when recovery is skipped or fails.
+capture_state() {
+    [ "${LOG_ON:-1}" = 1 ] && [ -n "$LOG_FILE" ] || return 0
+    {
+        printf '===== topology (%s) =====\n' "$1"
+        echo "-- class/net/$IFACE"
+        ls -l "$SYSFS/class/net/$IFACE" 2>/dev/null | grep -E 'phydev|device' || echo none
+        echo "-- dwmac driver dir ($DWMAC_DRV)"
+        ls -l "$SYSFS/bus/platform/drivers/$DWMAC_DRV" 2>/dev/null || echo missing
+        echo "-- mux driver dir ($MUX_DRV)"
+        ls -l "$SYSFS/bus/platform/drivers/$MUX_DRV" 2>/dev/null || echo missing
+        echo "-- platform devices (eth/mdio/mux)"
+        ls "$SYSFS/bus/platform/devices" 2>/dev/null | grep -iE 'ethernet|mdio' || echo none
+        echo "-- mdio_bus devices"
+        ls "$SYSFS/bus/mdio_bus/devices" 2>/dev/null || echo none
+        echo "-- gpiochips (label / of_node)"
+        for c in "$SYSFS"/class/gpio/gpiochip*; do
+            [ -e "$c" ] || continue
+            n=$(readlink -f "$c/device/of_node" 2>/dev/null) || n=?
+            printf '%s of=%s label=%s\n' "${c##*/}" "${n##*/}" \
+                "$(cat "$c/label" 2>/dev/null || echo ?)"
+        done
+        echo "-- dmesg (eth/mdio)"
+        "$DMESG" 2>/dev/null | grep -iE 'mdio|stmmac|dwmac|eth-recover|end0' | tail -n 25 || :
+        printf '===== end topology =====\n'
+    } >> "$LOG_FILE" 2>/dev/null || :
+}
+
+missing_count() {
+    "$DMESG" 2>/dev/null | grep -c 'MDIO device at address .* is missing' || :
+}
+
+phy_present() {
+    # Success = an external PHY device materialised on the child MDIO bus.
+    for d in "$SYSFS"/bus/mdio_bus/devices/"$PHY_BUS_PREFIX":*; do
+        [ -e "$d" ] && return 0
+    done
+    return 1
+}
+
+driver_dir() { printf '%s/bus/platform/drivers/%s' "$SYSFS" "$1"; }
+
+find_bound_device() {
+    d=$(driver_dir "$1")
+    [ -d "$d" ] || return 1
+    for e in "$d"/*; do
+        [ -L "$e" ] || continue
+        e=${e##*/}
+        [ "$e" = module ] && continue
+        printf '%s\n' "$e"
+        return 0
+    done
+    return 1
+}
+
+# A failed child PHY scan still leaves the mux bound; but if it were unbound its
+# platform device is found by matching the OF node basename (real name may carry a
+# parent-bus prefix such as ff600000.bus:mdio-multiplexer@4c000).
+find_platform_device() {
+    for e in "$SYSFS"/bus/platform/devices/*; do
+        [ -e "$e/of_node" ] || continue
+        node=$(readlink -f "$e/of_node" 2>/dev/null) || continue
+        [ "${node##*/}" = "$1" ] || continue
+        printf '%s\n' "${e##*/}"
+        return 0
+    done
+    return 1
+}
+
+discover_devices() {
+    DWMAC_NAME=$(find_bound_device "$DWMAC_DRV") || return 1
+    MUX_NAME=$(find_bound_device "$MUX_DRV" 2>/dev/null \
+        || find_platform_device "$MUX_NODE") || return 1
+    [ -n "$DWMAC_NAME" ] && [ -n "$MUX_NAME" ]
+}
+
+unbind_one() {
+    d=$(driver_dir "$1")
+    [ -d "$d" ] || return 0
+    [ -e "$d/$2" ] || return 0        # already unbound
+    echo "$2" > "$d/unbind" 2>/dev/null || :
+    sleep 0.3
+}
+
+# Children first (mux), then parent (dwmac provides the parent mdio bus).
+unbind_ethernet() {
+    unbind_one "$MUX_DRV" "$MUX_NAME"
+    unbind_one "$DWMAC_DRV" "$DWMAC_NAME"
+}
+
+bind_one() {
+    d=$(driver_dir "$1")
+    [ -n "$2" ] || { log "bind: empty device for $1"; return 1; }
+    [ -d "$d" ] || { log "bind: no driver dir $1"; return 1; }
+    [ -e "$d/$2" ] && return 0
+    echo "$2" > "$d/bind" 2>/dev/null || { log "bind failed: $1/$2"; return 1; }
+    return 0
+}
+
+# Parent first (dwmac -> mdio0), then mux, whose probe re-scans the child bus.
+bind_ethernet() {
+    bind_one "$DWMAC_DRV" "$DWMAC_NAME" || return 1
+    bind_one "$MUX_DRV" "$MUX_NAME" || return 1
+}
+
+gpio_chip_base() {
+    for c in "$SYSFS"/class/gpio/gpiochip*; do
+        [ -e "$c" ] || continue
+        node=$(readlink -f "$c/device/of_node" 2>/dev/null) || continue
+        [ "${node##*/}" = "$GPIO_OF_NODE" ] || continue
+        printf '%s\n' "${c##*/}" | tr -dc 0-9
+        return 0
+    done
+    return 1
+}
+
+# Active-low open-drain PHY reset on GPIOZ_15; assert then deassert per DT timings.
+pulse_phy_reset() {
+    base=$(gpio_chip_base) || { log 'PHY reset gpio chip not found'; return 1; }
+    n=$((base + GPIO_PIN))
+    echo "$n" > "$SYSFS/class/gpio/export" 2>/dev/null \
+        || { log "cannot export gpio $n"; return 1; }
+    echo out > "$SYSFS/class/gpio/gpio$n/direction" 2>/dev/null || :
+    echo 1 > "$SYSFS/class/gpio/gpio$n/value" 2>/dev/null || :   # deasserted
+    echo 0 > "$SYSFS/class/gpio/gpio$n/value"                    # assert reset
+    sleep 0.02
+    echo 1 > "$SYSFS/class/gpio/gpio$n/value"                    # release reset
+    sleep 0.1
+    echo "$n" > "$SYSFS/class/gpio/unexport" 2>/dev/null || :
+    log "pulsed PHY reset on gpio $n"
+}
+
+init_log() {
+    [ -n "${HC4_ETH_RECOVER_LOG:-}" ] && return 0
+    [ -d /bootstrap ] || mkdir -p /bootstrap 2>/dev/null || return 0
+    if ! grep -q ' /bootstrap ' /proc/mounts 2>/dev/null; then
+        mount "UUID=$BOOTSTRAP_UUID" /bootstrap 2>/dev/null || return 0
+    fi
+    touch "$LOG_FILE" 2>/dev/null || LOG_FILE=
+}
+
+main() {
+    [ -e "$SYSFS/class/net/$IFACE" ] || exit 0
+    init_log
+    before=$(missing_count)
+    [ "$before" -gt 0 ] || exit 0
+    log "MDIO scan failure detected"
+    capture_state pre
+    discover_devices || { log 'device discovery failed'; capture_state discover-fail; exit 1; }
+    log "resolved dwmac=$DWMAC_DRV/$DWMAC_NAME mux=$MUX_DRV/$MUX_NAME"
+
+    # Attempt 1: hardware reset then clean parent->child rebind (no GPIO first).
+    unbind_ethernet
+    bind_ethernet || { log 'rebind step failed'; capture_state rebind-fail; exit 1; }
+    sleep 2
+    if phy_present; then log 'Ethernet recovered by driver rebind'; exit 0; fi
+
+    # Attempt 2: pulse PHY reset between teardown and rebind.
+    log 'rebind insufficient; pulsing PHY hardware reset'
+    unbind_ethernet
+    pulse_phy_reset || :
+    bind_ethernet || { log 'reset-rebind step failed'; capture_state reset-rebind-fail; exit 1; }
+    sleep 2
+    if phy_present; then log 'Ethernet recovered after PHY reset'; exit 0; fi
+
+    log 'Ethernet still failing; leaving interface to NetworkManager retries'
+    capture_state final
+    exit 1
+}
+
+[ -n "${HC4_ETH_RECOVER_NO_MAIN:-}" ] || main "$@"

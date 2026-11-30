@@ -1,0 +1,54 @@
+# Sourced by the plaintext bootstrap; never log passphrase contents.
+ask_secret() {
+    printf '\nHC4 encrypted boot passphrase: ' > /dev/tty1
+    old=$(stty -g < /dev/tty1) || return 1
+    stty -echo < /dev/tty1 || return 1
+    IFS= read -r secret < /dev/tty1
+    rc=$?
+    stty "$old" < /dev/tty1
+    printf '\n' > /dev/tty1
+    [ "$rc" = 0 ] || return 1
+    (umask 077; printf '%s' "$secret" > "$RAM")
+    unset secret
+}
+unlock_boot() {
+    UNLOCK_MODE=
+    if [ -e "$STAGE" ]; then
+        if [ -f "$STAGE" ] && [ ! -L "$STAGE" ]; then
+            (umask 077; cp "$STAGE" "$RAM") || return 1
+        fi
+        rm -f "$STAGE" || return 1
+        sync || : "sync unavailable"
+        [ ! -e "$STAGE" ] || return 1
+        if [ -s "$RAM" ] && cryptsetup open --type luks2 --key-file "$RAM" "$1" "$2"; then
+            rm -f "$RAM"
+            UNLOCK_MODE=staged
+            return 0
+        fi
+        rm -f "$RAM"
+    fi
+    if command -v remote_unlock >/dev/null 2>&1; then
+        remote_unlock "$1" "$2" || return 1
+        UNLOCK_MODE=interactive
+        return 0
+    fi
+    while :; do
+        ask_secret || return 1
+        if cryptsetup open --type luks2 --key-file "$RAM" "$1" "$2"; then
+            UNLOCK_MODE=interactive   # RAM kept for stage_and_reboot
+            return 0
+        fi
+        rm -f "$RAM"
+        printf 'Unlock failed; try again.\n' > /dev/tty1
+    done
+}
+# Interactive unlocks must not kexec over a used Ethernet PHY: stash the RAM
+# passphrase as the reboot-only staged credential and let the caller reboot.
+stage_and_reboot() {
+    [ -s "$RAM" ] || return 1
+    (umask 077; cp "$RAM" "$STAGE") || return 1
+    sync 2>/dev/null || :
+    [ -s "$STAGE" ] || return 1
+    rm -f "$RAM" || return 1
+    return 0
+}

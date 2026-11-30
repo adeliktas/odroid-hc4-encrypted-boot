@@ -1,0 +1,70 @@
+# Sourced only by the HC4 bootstrap. All credential files live in initramfs RAM.
+stop_unlock_network() {
+    if [ -n "${lan_pid:-}" ]; then
+        rm -f /root/.ssh/authorized_keys
+        # SSH sessions create their own process groups, outside the listener's.
+        for stat in /proc/[0-9]*/stat; do
+            [ -r "$stat" ] || continue
+            read -r stop_pid stop_comm stop_state stop_parent stop_pgid stop_rest < "$stat" || continue
+            [ "$stop_parent" = "$lan_pid" ] || continue
+            if [ "$stop_pid" = "$stop_pgid" ]; then
+                kill -TERM -"$stop_pgid" 2>/dev/null || :
+            else
+                kill -TERM "$stop_pid" 2>/dev/null || :
+            fi
+        done
+        kill -TERM "$lan_pid" 2>/dev/null || :
+        wait "$lan_pid" 2>/dev/null || :
+        lan_pid=
+    fi
+    if [ -n "${lan_iface:-}" ]; then
+        ip addr del 192.168.101.20/24 dev "$lan_iface" 2>/dev/null || :
+        lan_iface=
+    fi
+    # phy_detach() on link down/unload suspends the PHY (BMCR power-down); a
+    # suspended RTL8211F does not answer the second kernel's MDIO scan. Keep
+    # the interface and drivers alive so the kexec'd kernel finds the PHY like
+    # at cold boot.
+    rm -rf /run/hc4-unlock
+}
+remote_unlock() {
+    umask 077
+    mkdir -p /run/hc4-unlock
+    printf '%s\n' "$1" > /run/hc4-unlock/device
+    printf '%s\n' "$2" > /run/hc4-unlock/name
+    modprobe dwmac-meson8b 2>/dev/null || :
+    modprobe realtek 2>/dev/null || :
+    lan_iface=
+    n=0
+    while [ "$n" -lt 30 ]; do
+        for dev in /sys/class/net/*; do
+            [ -e "$dev/device" ] || continue
+            lan_iface=${dev##*/}
+            break
+        done
+        [ -z "$lan_iface" ] || break
+        sleep 1
+        n=$((n + 1))
+    done
+    [ -n "$lan_iface" ] || { echo 'HC4 Ethernet device not found' > /dev/tty1; return 1; }
+    ip link set "$lan_iface" up || return 1
+    ip addr add 192.168.101.20/24 dev "$lan_iface" || return 1
+    ip route add default via 192.168.101.1 dev "$lan_iface" || return 1
+    /usr/sbin/dropbear -F -E -s -j -k -m -T 3 -I 180 -K 30 \
+        -p 192.168.101.20:2222 -P /run/hc4-unlock/dropbear.pid \
+        -r /hc4/ssh-host-key -c /hc4/ssh-unlock \
+        > /run/hc4-unlock/ssh.log 2>&1 &
+    lan_pid=$!
+    echo 'HC4: SSH unlock available at 192.168.101.20 port 2222' > /dev/tty1
+    while [ ! -b "/dev/mapper/$2" ]; do
+        kill -0 "$lan_pid" 2>/dev/null || { stop_unlock_network; return 1; }
+        sleep 1
+    done
+    # Give the command time to erase its temporary key and deliver its status.
+    n=0
+    while [ -d /run/hc4-unlock/lock ] && [ "$n" -lt 10 ]; do
+        sleep 1
+        n=$((n + 1))
+    done
+    stop_unlock_network
+}

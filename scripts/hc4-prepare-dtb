@@ -1,0 +1,26 @@
+#!/bin/sh
+# Keep the encrypted OS tree; carry only hardware memory/MAC fixups from U-Boot.
+set -eu
+normal=${1:?normal DTB required}
+live=${2:?runtime DTB required}
+output=${3:?output DTB required}
+cp "$normal" "$output"
+memories=0
+for node in $(fdtget -l "$live" /); do
+    case "$node" in memory|memory@*) ;; *) continue ;; esac
+    [ "$(fdtget -t s "$live" "/$node" device_type)" = memory ] || exit 1
+    cells=$(fdtget -t x "$live" "/$node" reg)
+    [ -n "$cells" ] || exit 1
+    # fdtget emits only hexadecimal cells; intentional splitting preserves banks.
+    fdtput -t x "$output" "/$node" reg $cells
+    memories=$((memories + 1))
+done
+[ "$memories" -gt 0 ] || exit 1
+if live_eth=$(fdtget -t s "$live" /aliases ethernet0 2>/dev/null) &&
+   normal_eth=$(fdtget -t s "$normal" /aliases ethernet0 2>/dev/null); then
+    for property in local-mac-address mac-address; do
+        if mac=$(fdtget -t bx "$live" "$live_eth" "$property" 2>/dev/null); then
+            fdtput -t bx "$output" "$normal_eth" "$property" $mac
+        fi
+    done
+fi
